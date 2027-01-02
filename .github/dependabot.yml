@@ -1,0 +1,37 @@
+version: 2
+
+updates:
+  # Almost every dependency in the shipped binary is indirect. The image build merges this go.mod
+  # into CoreDNS's, and the higher version wins, so an indirect bump here is the only way to patch
+  # a CoreDNS dependency ahead of a CoreDNS release.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 20
+    allow:
+      - dependency-type: all
+    ignore:
+      # CoreDNS v1.14.x builds against caddy v1. Follow CoreDNS's choice.
+      - dependency-name: github.com/coredns/caddy
+        versions: ['>=2']
+    groups:
+      go-modules:
+        patterns:
+          - '*'
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 20
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 20
+    groups:
+      actions:
+        patterns:
+          - '*'

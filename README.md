@@ -200,9 +200,21 @@ misconfigured.
 
 The standing cost of this repo is the rebuild obligation: the image pins a
 CoreDNS tag and a Go toolchain, and neither picks up security fixes on its own.
-CI rebuilds weekly, and Renovate watches `COREDNS_VERSION` and the Go modules.
+The newest release is rebuilt monthly, Dependabot watches the Go modules and the
+base images, and `tooling-updates.yml` watches `COREDNS_VERSION`.
 The table tests are the guard when bumping CoreDNS — the plugin API is stable
 but not frozen, so expect the occasional signature fix.
+
+## Releases
+
+Set the version in `VERSION`, commit it to `main`, then push a matching tag such as `v1.2.3`.
+CI tests and smoke-tests the image before publishing it, and refuses a tag that doesn't match.
+
+| Tag | Contents |
+|---|---|
+| `1.2.3` | Exactly that release; never changes |
+| `1.2`, `latest` | The newest release, rebuilt monthly if a new build would differ |
+| `edge` | The `main` branch |
 
 ## Scope
 

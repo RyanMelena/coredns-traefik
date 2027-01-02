@@ -1,0 +1,136 @@
+name: Rebuild
+
+# This file is the same in every image repository. What differs is in .github/image.env and .github/scripts.
+# Rebuilds the newest release to pick up fixes that arrive under an unchanged base image tag or
+# package name, which Dependabot cannot see. Publishes only if the base image's layers changed, or if
+# a new build has different contents, as listed by .github/scripts/contents.sh.
+# Exact versions such as 1.2.3 are never replaced.
+on:
+  # Temporary: remove once the monthly maintenance job has succeeded.
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if nothing changed
+        type: boolean
+        default: false
+
+concurrency: rebuild
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    name: Rebuild image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Load the image settings
+        run: |
+          grep -v '^#' .github/image.env >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - name: Check out the newest release
+        id: release
+        run: |
+          # The scripts come from main, so that older releases can use them.
+          cp -r .github/scripts "$RUNNER_TEMP/scripts"
+          tag=$(git tag --list 'v*' --sort=-version:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+          test -n "$tag"
+          git checkout --quiet "$tag"
+          version=${tag#v}
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "minor=${version%.*}" >> "$GITHUB_OUTPUT"
+          printf 'Newest release: `%s`\n\n' "$tag" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: docker/setup-buildx-action@v4
+      - name: Build a candidate
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ env.CONTEXT }}
+          load: true
+          pull: true
+          tags: image:smoke
+      - name: Decide whether to rebuild
+        id: decide
+        env:
+          FORCE: ${{ inputs.force || false }}
+        run: python3 "$RUNNER_TEMP/scripts/rebuild-check.py"
+      - name: Record the exact version's digest
+        id: exact
+        if: steps.decide.outputs.rebuild == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          digest=$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$IMAGE:$VERSION")
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: Test
+        if: steps.decide.outputs.rebuild == 'true'
+        run: |
+          bash "$RUNNER_TEMP/scripts/test.sh"
+          # Whatever the tests left behind must not reach the image.
+          git clean -ffdxq
+      - name: Smoke test
+        if: steps.decide.outputs.rebuild == 'true'
+        run: bash "$RUNNER_TEMP/scripts/smoke-test.sh" image:smoke
+      - uses: docker/metadata-action@v6
+        id: meta
+        if: steps.decide.outputs.rebuild == 'true'
+        with:
+          context: git
+          flavor: latest=false
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=${{ steps.release.outputs.minor }}
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.title=${{ env.TITLE }}
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+      - uses: docker/login-action@v4
+        if: steps.decide.outputs.rebuild == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish
+        id: build
+        if: steps.decide.outputs.rebuild == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ env.CONTEXT }}
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # The next step attests the provenance.
+          provenance: false
+      - uses: actions/attest-build-provenance@v4
+        if: steps.decide.outputs.rebuild == 'true'
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Verify the published tags
+        if: steps.decide.outputs.rebuild == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+          EXACT: ${{ steps.exact.outputs.digest }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          digest() { docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$1"; }
+          for tag in $TAGS; do
+            test "$(digest "$tag")" = "$DIGEST"
+            echo "- \`$tag\` is now \`$DIGEST\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          test "$(digest "$IMAGE:$VERSION")" = "$EXACT"
+          echo "- \`$IMAGE:$VERSION\` is unchanged at \`$EXACT\`" | tee -a "$GITHUB_STEP_SUMMARY"
