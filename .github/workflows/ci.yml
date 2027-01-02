@@ -1,0 +1,57 @@
+name: CI
+
+# This file is the same in every image repository. What differs is in .github/image.env and .github/scripts.
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # A push to main runs this through publish.yml, where the run is worth finishing.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that every stored version agrees
+        run: bash .github/scripts/version.sh --check
+      - name: Test
+        run: bash .github/scripts/test.sh
+
+  image:
+    name: Build image
+    # publish.yml builds its own image. Called from there, github.workflow is the caller's name.
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && github.workflow == 'CI')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Load the image settings
+        run: |
+          grep -v '^#' .github/image.env >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v4
+      # The build below reuses these layers.
+      - name: Build for the smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ env.CONTEXT }}
+          load: true
+          tags: image:smoke
+          cache-from: type=gha
+      - name: Smoke test
+        run: bash .github/scripts/smoke-test.sh image:smoke
+      - name: Build for every platform
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ env.CONTEXT }}
+          platforms: ${{ env.PLATFORMS }}
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

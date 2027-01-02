@@ -1,0 +1,97 @@
+name: Publish
+
+# This file is the same in every image repository. What differs is in .github/image.env and .github/scripts.
+# v1.2.3 publishes 1.2.3, 1.2 and latest; main publishes edge.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Publish image
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag matches the stored version
+        if: github.ref_type == 'tag'
+        run: bash .github/scripts/version.sh --check "${GITHUB_REF_NAME#v}"
+      - name: Load the image settings
+        run: |
+          grep -v '^#' .github/image.env >> "$GITHUB_ENV"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v4
+      # The push below reuses these layers.
+      - name: Build for the smoke test
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ env.CONTEXT }}
+          load: true
+          pull: true
+          tags: image:smoke
+          # A release starts without the cache, so it installs current system packages.
+          cache-from: ${{ github.ref_type != 'tag' && 'type=gha' || '' }}
+      - name: Smoke test
+        run: bash .github/scripts/smoke-test.sh image:smoke
+      - uses: docker/metadata-action@v6
+        id: meta
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=edge,branch=main
+          labels: |
+            org.opencontainers.image.title=${{ env.TITLE }}
+            org.opencontainers.image.description=${{ env.DESCRIPTION }}
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and publish
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ env.CONTEXT }}
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          annotations: ${{ steps.meta.outputs.annotations }}
+          # The next step attests the provenance.
+          provenance: false
+          # A release starts without the cache, so it installs current system packages.
+          cache-from: ${{ github.ref_type != 'tag' && 'type=gha' || '' }}
+          cache-to: type=gha,mode=max
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+      - name: Report the published tags
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          for tag in $TAGS; do
+            test "$(docker buildx imagetools inspect --format '{{.Manifest.Digest}}' "$tag")" = "$DIGEST"
+            echo "- \`$tag\` is now \`$DIGEST\`" | tee -a "$GITHUB_STEP_SUMMARY"
+          done

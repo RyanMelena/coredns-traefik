@@ -1,0 +1,38 @@
+name: Tooling updates
+
+# This file is the same in every repository that has .github/scripts/tooling-update.sh.
+# The script's tools are pinned in the Dockerfile, where Dependabot can't see them.
+# Each month this opens a PR for a newer release of each, and starts CI on it.
+# Needs Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
+on:
+  schedule:
+    - cron: '0 6 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: tooling-updates
+  cancel-in-progress: false
+
+jobs:
+  update:
+    name: Open PRs for newer releases
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check each tool
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898299+github-actions[bot]@users.noreply.github.com'
+          failed=0
+          for tool in $(bash .github/scripts/tooling-update.sh --list); do
+            git switch --quiet --force main
+            bash .github/scripts/tooling-update.sh "$tool" || { echo "::error::$tool failed"; failed=1; }
+          done
+          exit "$failed"
